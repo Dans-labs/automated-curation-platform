@@ -6,6 +6,7 @@ import subprocess
 import time
 import uuid
 from datetime import datetime, timezone
+from requests_toolbelt import MultipartEncoder
 from pypdf import PdfWriter
 import re
 import jmespath
@@ -24,6 +25,21 @@ from src.acp.db.dbz import StateVersion, DataFile, DepositStatus, MetadataType, 
     IngestFileStatus
 from src.acp.models.bridge_output_model import IdentifierItem, IdentifierProtocol, TargetResponse, ResponseContentType
 
+def resolve_mime_type(file_name: str, db_mime: str | None = None) -> str:
+    """Best MIME type for an upload: guessed from the file name first,
+    then the DB value if it looks like a real MIME type, else octet-stream."""
+    guessed, _ = mimetypes.guess_type(file_name)
+    for candidate in (guessed, db_mime):
+        if candidate and "/" in candidate and candidate != "application/octet-stream":
+            return candidate
+    return "application/octet-stream"
+
+def response_error_detail(response) -> str:
+    try:
+        body = json.dumps(response.json())
+    except ValueError:
+        body = response.text[:2000]
+    return f'HTTP {response.status_code} {response.reason}: {body}'
 
 class DataverseIngester(Bridge):
     """
@@ -144,6 +160,20 @@ class DataverseIngester(Bridge):
 
         tdm.response = target_repo_response
         return tdm
+
+    def __post_file(self, url, file_rec, mime, json_data, headers):
+        """Stream a file to Dataverse as multipart without loading it into memory."""
+        with open(file_rec.path, 'rb') as f:
+            enc = MultipartEncoder(fields={
+                'file': (file_rec.name, f, mime),
+                'jsonData': json.dumps(json_data),
+            })
+            return requests.post(
+                url,
+                data=enc,
+                headers={**headers, 'Content-Type': enc.content_type},
+                timeout=app_settings.get("DATAVERSE_RESPONSE_TIMEOUT", 360000),
+            )
 
     def __process_submit_dataset(self, dv_headers, str_dv_metadata, str_updated_metadata, target_repo_response, tdm):
         logging.info(f'Ingesting metadata {self.dataset_id} to {self.target.target_url}')
@@ -381,6 +411,7 @@ class DataverseIngester(Bridge):
                     # logging.info(f'File {file_rec.name} is successfully metadata updated')
 
         #now ingest new files
+        #now ingest new files
         for file_element in dv_file_json:
             already_processed = dv_file_json[file_element].get("processed", False)
             if not already_processed:
@@ -388,39 +419,34 @@ class DataverseIngester(Bridge):
                 if file_rec:
                     logging.info(f'File {file_element} is not ingested. So ingest it')
                     jsonData = json.loads(str_dv_file).get(file_element)
-                    data = {"jsonData": json.dumps(jsonData)}
+                    mime = resolve_mime_type(file_rec.name, file_rec.mime_type)
+                    jsonData["mimeType"] = mime
                     url_base = f"{self.target.base_url}/api/datasets/:persistentId/add?persistentId={pid}"
                     if file_rec.mime_type == "application/zip":
                         self.__handle_zip_file(file_rec, time.perf_counter())
-                    with open(file_rec.path, 'rb') as f:
-                        logging.debug(f"file_rec.path: {file_rec.path}. file_rec.name: {file_rec.name}.headers: {headers}")
-                        files = {'file': (file_rec.name, f)}
-                        response_ingest_file = requests.post(url_base, files=files, data=data, headers=headers,
-                                                             timeout=app_settings.get("DATAVERSE_RESPONSE_TIMEOUT",
-                                                                                      360000))
-                        if response_ingest_file.status_code != status.HTTP_200_OK:
-                            logging.error(f'File {file_rec.name} is FAIL ingested. Response: {response_ingest_file.json()}')
-                            raise ValueError(response_ingest_file.json())
 
-                        logging.info(f'File {file_rec.name} is successfully ingested. Response: {response_ingest_file.json()}')
-                        self.__add_file_embargo(headers, jsonData, pid, response_ingest_file.json())
+                    response_ingest_file = self.__post_file(url_base, file_rec, mime, jsonData, headers)
+
+                    if response_ingest_file.status_code != status.HTTP_200_OK:
+                        detail = response_error_detail(response_ingest_file)
+                        logging.error(f'File {file_rec.name} is FAIL ingested. Response: {detail}')
+                        raise ValueError(detail)
+
+                    response_data = response_ingest_file.json()
+                    logging.info(f'File {file_rec.name} is successfully ingested. Response: {response_data}')
+                    self.__add_file_embargo(headers, jsonData, pid, response_data)
                     self.__delete_file(file_rec)
 
     def replace_file_dv_target(self, file, file_id, file_rec, headers, pid, jsonData):
         start = time.perf_counter()
+        mime = resolve_mime_type(file_rec.name, file_rec.mime_type)
         jsonData["forceReplace"] = True
+        jsonData["mimeType"] = mime
         url_base = f"{self.target.base_url}/api/files/{file_id}/replace"
         timeout_seconds = app_settings.get("DATAVERSE_RESPONSE_TIMEOUT", 360000)
 
         logging.info(f'Start ingesting file {file_rec.name}. Size: {file_rec.size}. Ingest to {url_base}')
-        with open(file_rec.path, 'rb') as f:
-            response = requests.post(
-                url_base,
-                files={'file': (file_rec.name, f)},
-                data={"jsonData": json.dumps(jsonData)},
-                headers=headers,
-                timeout=timeout_seconds
-            )
+        response = self.__post_file(url_base, file_rec, mime, jsonData, headers)
 
         if response.status_code != status.HTTP_200_OK:
             logging.error(f'File {file_rec.name} failed to ingest. Response: {response.json()}')
@@ -461,8 +487,11 @@ class DataverseIngester(Bridge):
             if not jsonData:
                 continue
 
+            mime = resolve_mime_type(file_rec.name, file_rec.mime_type)
+            jsonData["mimeType"] = mime
+            logging.info(f'{file_rec.name} -> {mime}')
+
             start_timer = time.perf_counter()
-            data = {"jsonData": json.dumps(jsonData)}
             if file_rec.mime_type == "application/zip":
                 self.__handle_zip_file(file_rec, start_timer)
 
@@ -471,50 +500,26 @@ class DataverseIngester(Bridge):
             file_rec.ingest_status = IngestFileStatus.IN_PROGRESS
             file_rec.ingested_at = datetime.now(timezone.utc)
             self.db_manager.update_file(file_rec)
-            if file_rec.size < app_settings.get("MAX_INGEST_SIZE_USING_PYTHON", 100000000):
-                logging.info(f'Ingest SMALL FILE using python: {file_rec.name}')
-                with open(file_rec.path, 'rb') as f:
-                    response = requests.post(
-                        url_base,
-                        files={'file': (file_rec.name, f)},
-                        data=data,
-                        headers=headers,
-                        timeout=app_settings.get("DATAVERSE_RESPONSE_TIMEOUT", 360000)
-                    )
 
-                if response.status_code != status.HTTP_200_OK:
-                    logging.error(f'File {file_rec.name} failed to ingest. Response: {response.json()}')
-                    file_rec.ingest_status = IngestFileStatus.FAILED
-                    file_rec.ingest_status_message = f'File {file_rec.name} - Ingest status code: {response.status_code} - {response.json()}'
-                    raise ValueError(response.json())
+            response = self.__post_file(url_base, file_rec, mime, jsonData, headers)
 
-                response_data = response.json()
-                msg = f'File {file_rec.name} is successfully ingested, small file - using python'
-                logging.info(msg)
-            else:
-                logging.info(f'Ingest LARGE FILE using script: {file_rec.name}')
-                jsonData_str = json.dumps(jsonData)
-                try:
-                    output = f'{app_settings.DATA_TMP_BASE_DIR}/{self.app_name}/{self.dataset_id}/{str(uuid.uuid4().int)}.txt'
-                    logging.info(f'Output: {output}')
-                    result = subprocess.run(
-                        [app_settings.SHELL_SCRIPT_PATH, file_rec.path, url_base, jsonData_str, self.target.password, output],
-                        check=True, text=True, capture_output=True
-                    )
-                    logging.info(f'File {file_rec.name} is successfully ingested')
-                    response_data = json.loads(result.stdout)
-                except subprocess.CalledProcessError as e:
-                    logging.error(f'File {file_rec.name} is FAIL ingested. Response: {e.stderr}')
-                    raise ValueError(str(e.stderr))
-                except Exception as e:
-                    logging.error(f'File {file_rec.name} is FAIL ingested. Response: {e}')
-                    raise ValueError(str(e))
-                msg = f'File {file_rec.name} is successfully ingested, large file - using script'
+            if response.status_code != status.HTTP_200_OK:
+                detail = response_error_detail(response)
+                logging.error(f'File {file_rec.name} failed to ingest. Response: {detail}')
+                file_rec.ingest_status = IngestFileStatus.FAILED
+                file_rec.ingest_status_message = f'File {file_rec.name} - {detail}'
+                self.db_manager.update_file(file_rec)
+                raise ValueError(detail)
+
+            response_data = response.json()
+            msg = f'File {file_rec.name} is successfully ingested - streamed using python'
+            logging.info(msg)
+
             file_rec.ingest_status = IngestFileStatus.SUCCESS
             file_rec.ingest_status_message = msg
             file_rec.ingest_duration = round(time.perf_counter() - start_timer, 2)
             self.db_manager.update_file(file_rec)
-            logging.info(f'Finish ingesting file {file_rec.name} to {pid} in {round(time.perf_counter() - start_timer, 2)} seconds.')
+            logging.info(f'Finish ingesting file {file_rec.name} to {pid} in {file_rec.ingest_duration} seconds.')
             self.__delete_file(file_rec)
             self.__add_file_embargo(headers, jsonData, pid, response_data)
 
