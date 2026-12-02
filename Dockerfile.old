@@ -31,7 +31,7 @@ COPY resources ./resources
 
 RUN  poetry install
 RUN  poetry build
-RUN  pip install --no-cache-dir dist/*.whl && rm -rf dist/*.whl && chmod +x ${BASE_DIR}/resources/utils/ingest.sh
+RUN  pip install --no-cache-dir dist/*.whl && rm -rf dist/*.whl
 
 RUN chown -R akmi:akmi ${BASE_DIR}
 

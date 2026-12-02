@@ -39,7 +39,7 @@ COPY docker-entrypoint.sh ./docker-entrypoint.sh
 COPY pyproject.toml .
 COPY README.md .
 COPY uv.lock .
-RUN chmod +x ${BASE_DIR}/resources/utils/ingest.sh ${BASE_DIR}/docker-entrypoint.sh
+RUN chmod +x ${BASE_DIR}/docker-entrypoint.sh
 
 RUN uv venv --clear .venv
 # Install dependencies
