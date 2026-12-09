@@ -61,6 +61,22 @@ ACP also utilizes the TUS Protocol, an open protocol designed for reliable, resu
 The following image shows the TUS protocol in action, allowing users to upload large files (tested up to 400Gb) seamlessly and efficiently:
 ![tus-upload](./resources/images/ohsmart-large-files.png)
 
+## Dataverse deposit diagnostics
+
+After creating a Dataverse dataset, ACP saves its PID and creation response in
+the target repository record with status `PROGRESS`, before uploading any files.
+This checkpoint is not a completed deposit and does not enable automatic resume.
+Normal completion or error handling subsequently updates the result.
+
+The worker logs each file upload's start, multipart bytes read, percentage,
+elapsed time, and response status. Progress is reported at 5% boundaries or
+after 30 seconds when the stream is read again. It includes multipart overhead;
+100% means the request body has been read, not that Dataverse has accepted it.
+A separate message marks waiting for the response. A blocked socket produces no
+progress callbacks, so a stopped log stream can indicate a stalled request.
+Request exceptions are logged with the file name and last byte count and then
+propagated to normal deposit error handling.
+
 ## Authentication Support
 
 ACP currently supports the following authentication mechanisms:

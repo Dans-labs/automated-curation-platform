@@ -6,7 +6,7 @@ import subprocess
 import time
 import uuid
 from datetime import datetime, timezone
-from requests_toolbelt import MultipartEncoder
+from requests_toolbelt import MultipartEncoder, MultipartEncoderMonitor
 from pypdf import PdfWriter
 import re
 import jmespath
@@ -163,17 +163,61 @@ class DataverseIngester(Bridge):
 
     def __post_file(self, url, file_rec, mime, json_data, headers):
         """Stream a file to Dataverse as multipart without loading it into memory."""
+        start = time.perf_counter()
+        last_logged_at = start
+        last_bucket = 0
+
+        def log_progress(monitor: MultipartEncoderMonitor) -> None:
+            nonlocal last_logged_at, last_bucket
+            now = time.perf_counter()
+            progress = monitor.bytes_read * 100 / monitor.len
+            bucket = int(progress // 5)
+            if bucket > last_bucket or (bucket < 20 and now - last_logged_at >= 30):
+                logging.info(
+                    "Dataverse upload progress: dataset_id=%s file=%s bytes_read=%s/%s "
+                    "progress=%.1f%% elapsed=%.2fs",
+                    self.dataset_id, file_rec.name, monitor.bytes_read, monitor.len,
+                    progress, now - start,
+                )
+                if bucket == 20:
+                    logging.info(
+                        "Dataverse upload body fully read; awaiting response: dataset_id=%s file=%s",
+                        self.dataset_id, file_rec.name,
+                    )
+                last_bucket = bucket
+                last_logged_at = now
+
         with open(file_rec.path, 'rb') as f:
             enc = MultipartEncoder(fields={
                 'file': (file_rec.name, f, mime),
                 'jsonData': json.dumps(json_data),
             })
-            return requests.post(
-                url,
-                data=enc,
-                headers={**headers, 'Content-Type': enc.content_type},
-                timeout=app_settings.get("DATAVERSE_RESPONSE_TIMEOUT", 360000),
+            monitor = MultipartEncoderMonitor(enc, log_progress)
+            timeout = app_settings.get("DATAVERSE_RESPONSE_TIMEOUT", 360000)
+            logging.info(
+                "Dataverse upload started: dataset_id=%s file=%s multipart_bytes=%s "
+                "progress=0%% timeout=%ss",
+                self.dataset_id, file_rec.name, monitor.len, timeout,
             )
+            try:
+                response = requests.post(
+                    url,
+                    data=monitor,
+                    headers={**headers, 'Content-Type': monitor.content_type},
+                    timeout=timeout,
+                )
+            except requests.RequestException:
+                logging.exception(
+                    "Dataverse upload request failed: dataset_id=%s file=%s bytes_read=%s/%s elapsed=%.2fs",
+                    self.dataset_id, file_rec.name, monitor.bytes_read, monitor.len,
+                    time.perf_counter() - start,
+                )
+                raise
+            logging.info(
+                "Dataverse upload response: dataset_id=%s file=%s status=%s elapsed=%.2fs",
+                self.dataset_id, file_rec.name, response.status_code, time.perf_counter() - start,
+            )
+            return response
 
     def __process_submit_dataset(self, dv_headers, str_dv_metadata, str_updated_metadata, target_repo_response, tdm):
         logging.info(f'Ingesting metadata {self.dataset_id} to {self.target.target_url}')
@@ -187,7 +231,15 @@ class DataverseIngester(Bridge):
         self.__set_repo_identifiers(identifier_items, pid, target_repo_response)
         tdm.external_identifiers = identifier_items#json.dumps([i.model_dump() for i in identifier_items])
         tdm.deposited_version = "DRAFT" # TODO: Check the version:https://guides.dataverse.org/en/latest/api/native-api.html#datasets
-        tdm.deposit_status = DepositStatus.FINISH
+        tdm.deposit_status = DepositStatus.PROGRESS
+        target_repo_response.content = dv_response_json
+        target_repo_response.content_type = ResponseContentType.JSON
+        target_repo_response.status_code = dv_response.status_code
+        self.save_state(tdm)
+        logging.info(
+            "Dataverse dataset checkpoint saved before file uploads: dataset_id=%s pid=%s",
+            self.dataset_id, pid,
+        )
         if self.target.metadata and self.target.metadata.transformed_metadata and self.dataset_rec.metadata_type == MetadataType.JSON:
             self.__ingest_files(pid, str_updated_metadata, dv_headers)
             logging.info('The dataset and its file is successfully ingested.')
@@ -197,6 +249,7 @@ class DataverseIngester(Bridge):
             target_repo_response.status_code = self.__publish_dataset(pid, dv_headers)
             tdm.deposited_version = StateVersion.PUBLISHED
 
+        tdm.deposit_status = DepositStatus.FINISH
         return dv_response, pid
 
     def __process_resubmit_dataset(self, dv_headers, str_dv_metadata, str_updated_metadata, tdm):
