@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.idea
+.vscode
+
+# Never bake secrets, runtime data or logs into an image
+conf/.secrets.toml
+conf/*.secrets*
+.env*
+data/
+logs/
+*.log
